@@ -167,6 +167,8 @@ private:
                             int timeoutMs);
   // NEW: retries failed providers with growing delays; never drops channels.
   void RetryIncompleteChannels(std::vector<std::string> failed);
+  // Blocks until the provider list could be loaded; false if stopped before that.
+  bool WaitForBackend(const std::function<bool(const std::string&, nlohmann::json&)>& parseJson);
 
   void DetectInputstreamVersion();
 

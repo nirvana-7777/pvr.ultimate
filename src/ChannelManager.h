@@ -22,7 +22,13 @@ public:
                       std::vector<std::string>* failedProviders = nullptr);
 
     int GetChannelsAmount() const;
+    // Both return IsComplete(), read under the same lock as the data they deliver.
     bool GetChannels(bool radio, kodi::addon::PVRChannelsResultSet& results) const;
+    bool GetGroupMembers(bool radio, const std::string& groupName,
+                         kodi::addon::PVRChannelGroupMembersResultSet& results) const;
+    // False while any enabled provider has neither fresh nor retained channels. Kodi must
+    // then get an error, otherwise it deletes the missing channels and their settings.
+    bool IsComplete() const;
     bool GetChannelInfo(int channelUid, std::string& provider, std::string& channelId, int& catchupHours) const;
     bool GetChannelByUid(int channelUid, UltimateChannel& channel) const;
 
@@ -49,5 +55,6 @@ private:
     std::vector<UltimateChannel> m_channels;
     std::map<int, ChannelLookupInfo> m_channelLookup;  // keyed by channel uid
     std::unordered_map<int, size_t> m_channelIndex;  // channel uid -> index into m_channels, O(1) GetChannelByUid
+    bool m_complete = false;
     mutable std::shared_mutex m_dataMutex;
 };

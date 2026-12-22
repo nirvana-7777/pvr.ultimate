@@ -103,26 +103,15 @@ void CPVRUltimate::InitializeAsync() {
   std::vector<std::string> failedChannelProviders;
 
   try {
-    if (RetryBackendCall("initialization")) {
-      if (m_stopInit.load()) {
-        m_initRunning = false;
-        m_initCv.notify_all();
-        return;
-      }
+    auto httpGet = [this](const std::string& endpoint) -> std::string {
+      return this->HttpGet(this->BuildApiUrl(endpoint));
+    };
+    auto parseJson = [](const std::string& response, nlohmann::json& doc) -> bool {
+      return Utils::ParseJsonResponse(response, doc);
+    };
 
+    if (WaitForBackend(parseJson)) {
       DetectBackendCapabilities();
-
-      auto httpGet = [this](const std::string& endpoint) -> std::string {
-        return this->HttpGet(this->BuildApiUrl(endpoint));
-      };
-      auto parseJson = [](const std::string& response, nlohmann::json& doc) -> bool {
-        return Utils::ParseJsonResponse(response, doc);
-      };
-
-      if (m_stopInit.load()) { m_initRunning = false; m_initCv.notify_all(); return; }
-      if (!m_providerManager->LoadProviders(httpGet, parseJson)) {
-        kodi::Log(ADDON_LOG_ERROR, "Failed to load providers");
-      }
 
       // First start without a stored selection: ask BEFORE warm-up/channel loading, so
       // deselected providers are never loaded at all.
@@ -157,8 +146,6 @@ void CPVRUltimate::InitializeAsync() {
       if (!m_timerManager->LoadTimers(providers, httpGet, parseJson)) {
         kodi::Log(ADDON_LOG_WARNING, "Failed to load timers or none available");
       }
-    } else {
-      kodi::QueueNotification(QUEUE_WARNING, "PVR Ultimate", "Backend unavailable - check connection settings");
     }
   } catch (const std::exception& e) {
     kodi::Log(ADDON_LOG_ERROR, "Background initialization failed: %s", e.what());
@@ -181,8 +168,8 @@ void CPVRUltimate::InitializeAsync() {
   // Kodi's initial PVR import runs concurrently with this background load
   // (that's the whole point of doing this off the constructor thread), so
   // it will very likely call GetChannels()/GetProviders()/etc. before
-  // m_initialized flips true above, get an empty-but-successful result via
-  // IsReady() gating, and consider its initial import complete. Nothing
+  // m_initialized flips true above and get an error via IsReady() gating
+  // (never an empty success, which would make it delete its data). Nothing
   // else tells Kodi to re-check afterwards - these Trigger*Update() calls
   // are what asks Kodi to re-fetch now that data actually exists. Skipped
   // entirely if init was cancelled (stop/shutdown/OnSystemWake reload) so
@@ -198,7 +185,7 @@ void CPVRUltimate::InitializeAsync() {
   // NEW: some providers gave no channels (auth not ready, upstream outage,
   // still warming). Retry them with growing delays; the retry loop never
   // drops a channel (LoadChannels keeps old entries for failed providers).
-  if (!m_stopInit.load() && !failedChannelProviders.empty()) {
+  if (!m_stopInit.load() && (!failedChannelProviders.empty() || !m_channelManager->IsComplete())) {
     RetryIncompleteChannels(failedChannelProviders);
   }
 }
@@ -209,6 +196,28 @@ bool CPVRUltimate::SleepInterruptible(int ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   }
   return !m_stopInit.load();
+}
+
+bool CPVRUltimate::WaitForBackend(
+    const std::function<bool(const std::string&, nlohmann::json&)>& parseJson) {
+  // Single attempts, so that stopping the addon is not held up by HttpGet's retries.
+  // The URL is rebuilt each time, which picks up corrected connection settings.
+  auto httpGetOnce = [this](const std::string& endpoint) -> std::string {
+    return this->HttpGetNoRetry(this->BuildApiUrl(endpoint));
+  };
+  int delayMs = std::max(m_retryDelayMs.load(), 1000);
+  for (int attempt = 1; !m_stopInit.load(); ++attempt) {
+    if (m_providerManager->LoadProviders(httpGetOnce, parseJson)) {
+      m_backendAvailable = true;
+      return true;
+    }
+    if (attempt == 5) {
+      kodi::QueueNotification(QUEUE_WARNING, "PVR Ultimate", "Backend unavailable - check connection settings");
+    }
+    if (!SleepInterruptible(delayMs)) break;
+    delayMs = std::min(delayMs * 2, 60000);
+  }
+  return false;
 }
 
 void CPVRUltimate::WaitForBackendWarmup(const std::function<std::string(const std::string&)>& httpGet,
@@ -237,20 +246,26 @@ void CPVRUltimate::RetryIncompleteChannels(std::vector<std::string> failed) {
     return Utils::ParseJsonResponse(response, doc);
   };
 
-  for (int delaySec : kDelaysSec) {
-    if (failed.empty()) return;
-    kodi::Log(ADDON_LOG_INFO, "%d provider(s) without channels, retrying in %d s", static_cast<int>(failed.size()), delaySec);
+  constexpr size_t kSteps = sizeof(kDelaysSec) / sizeof(kDelaysSec[0]);
+  // While the list is incomplete Kodi only gets errors, so keep trying for as long as
+  // that lasts. Stragglers with retained channels are given up after the schedule.
+  for (size_t attempt = 0; !failed.empty() || !m_channelManager->IsComplete(); ++attempt) {
+    if (attempt >= kSteps && m_channelManager->IsComplete()) return;
+    const int delaySec = kDelaysSec[std::min(attempt, kSteps - 1)];
+    kodi::Log(ADDON_LOG_INFO, "Channel list incomplete or stale, retrying in %d s", delaySec);
     if (!SleepInterruptible(delaySec * 1000)) return;
     if (!m_providerManager->LoadProviders(httpGet, parseJson)) continue;
     WaitForBackendWarmup(httpGet, parseJson, 30000);
 
     const auto& providers = m_providerManager->GetProviders();
     const int before = m_channelManager->GetChannelsAmount();
+    const bool wasComplete = m_channelManager->IsComplete();
     std::vector<std::string> stillFailed;
     m_channelManager->LoadChannels(providers, httpGet, parseJson, &stillFailed);
     failed = std::move(stillFailed);
 
-    if (m_channelManager->GetChannelsAmount() != before) {
+    if (m_channelManager->GetChannelsAmount() != before ||
+        m_channelManager->IsComplete() != wasComplete) {
       TriggerChannelUpdate();
       TriggerChannelGroupsUpdate();
     }
@@ -743,7 +758,7 @@ PVR_ERROR CPVRUltimate::GetProvidersAmount(int& amount) {
 }
 
 PVR_ERROR CPVRUltimate::GetProviders(kodi::addon::PVRProvidersResultSet& results) {
-  if (!IsReady()) return PVR_ERROR_NO_ERROR;
+  if (!IsReady()) return PVR_ERROR_SERVER_ERROR;
   m_providerManager->GetProviders(results);
   return PVR_ERROR_NO_ERROR;
 }
@@ -759,9 +774,9 @@ PVR_ERROR CPVRUltimate::GetChannelsAmount(int& amount) {
 }
 
 PVR_ERROR CPVRUltimate::GetChannels(bool radio, kodi::addon::PVRChannelsResultSet& results) {
-  if (!IsReady()) return PVR_ERROR_NO_ERROR;
-  m_channelManager->GetChannels(radio, results);
-  return PVR_ERROR_NO_ERROR;
+  if (!IsReady()) return PVR_ERROR_SERVER_ERROR;
+  // Kodi adds/updates what it receives even with an error, but then removes nothing.
+  return m_channelManager->GetChannels(radio, results) ? PVR_ERROR_NO_ERROR : PVR_ERROR_SERVER_ERROR;
 }
 
 #ifdef ULTIMATE_HAS_PVR_SOURCE
@@ -902,21 +917,10 @@ PVR_ERROR CPVRUltimate::GetChannelGroupMembers(
     const kodi::addon::PVRChannelGroup& group,
     kodi::addon::PVRChannelGroupMembersResultSet& results) {
 
-  bool isRadioGroup = group.GetIsRadio();
-  std::string groupName = group.GetGroupName();
-
-  const auto& channels = m_channelManager->GetChannels();
-
-  for (const auto& channel : channels) {
-    if (channel.isRadio == isRadioGroup) {
-      kodi::addon::PVRChannelGroupMember member;
-      member.SetGroupName(groupName);
-      member.SetChannelUniqueId(channel.uid);
-      member.SetChannelNumber(channel.channelNumber);
-      results.Add(member);
-    }
-  }
-  return PVR_ERROR_NO_ERROR;
+  if (!IsReady()) return PVR_ERROR_SERVER_ERROR;
+  return m_channelManager->GetGroupMembers(group.GetIsRadio(), group.GetGroupName(), results)
+             ? PVR_ERROR_NO_ERROR
+             : PVR_ERROR_SERVER_ERROR;
 }
 
 // ============================================================================
@@ -1054,7 +1058,7 @@ PVR_ERROR CPVRUltimate::GetRecordingsAmount(bool deleted, int& amount) {
 }
 
 PVR_ERROR CPVRUltimate::GetRecordings(bool deleted, kodi::addon::PVRRecordingsResultSet& results) {
-  if (!IsReady()) return PVR_ERROR_NO_ERROR;
+  if (!IsReady()) return PVR_ERROR_SERVER_ERROR;
   m_recordingManager->GetRecordings(deleted, results);
   return PVR_ERROR_NO_ERROR;
 }
@@ -1149,7 +1153,7 @@ PVR_ERROR CPVRUltimate::GetTimersAmount(int& amount) {
 }
 
 PVR_ERROR CPVRUltimate::GetTimers(kodi::addon::PVRTimersResultSet& results) {
-  if (!IsReady()) return PVR_ERROR_NO_ERROR;
+  if (!IsReady()) return PVR_ERROR_SERVER_ERROR;
   m_timerManager->GetTimers(results);
   return PVR_ERROR_NO_ERROR;
 }
@@ -1368,7 +1372,7 @@ void CPVRUltimate::ReloadAfterProviderChange() {
   TriggerTimerUpdate();
 
   // Providers without usable channels yet: hand them to the usual retry loop.
-  if (!failedChannels.empty()) {
+  if (!failedChannels.empty() || !m_channelManager->IsComplete()) {
     m_initThread = std::thread([this, failedChannels]() mutable {
       m_stopInit = false;
       m_initRunning = true;

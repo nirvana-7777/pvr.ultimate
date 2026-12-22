@@ -33,10 +33,16 @@ bool ChannelManager::LoadChannels(const std::vector<UltimateProvider>& providers
   for (size_t providerIndex = 0; providerIndex < providers.size(); ++providerIndex) {
     const auto& provider = providers[providerIndex];
     if (provider.enabled) {
-      if (!LoadChannelsForProvider(provider.name, provider.uniqueId, static_cast<int>(providerIndex),
-                                   httpGet, parseJson, newChannels, newLookup)) {
-        failed.push_back(provider.name);
+      const size_t countBefore = newChannels.size();
+      bool ok = LoadChannelsForProvider(provider.name, provider.uniqueId, static_cast<int>(providerIndex),
+                                        httpGet, parseJson, newChannels, newLookup);
+      // An empty list is only believed if the backend says the provider is ready.
+      if (ok && newChannels.size() == countBefore && provider.channelState != "ready") {
+        kodi::Log(ADDON_LOG_WARNING, "No channels from %s (state '%s'), treating as failed",
+                  provider.name.c_str(), provider.channelState.c_str());
+        ok = false;
       }
+      if (!ok) failed.push_back(provider.name);
     }
   }
 
@@ -44,7 +50,14 @@ bool ChannelManager::LoadChannels(const std::vector<UltimateProvider>& providers
 
   // NEW: a provider that gave no usable answer THIS time keeps the channels it
   // had before (a reload must never make channels vanish). On the very first
-  // load there is nothing to keep.
+  // load there is nothing to keep, so the list is incomplete.
+  bool complete = !providers.empty();
+  for (const auto& name : failed) {
+    if (std::none_of(m_channels.begin(), m_channels.end(),
+                     [&name](const UltimateChannel& ch) { return ch.provider == name; })) {
+      complete = false;
+    }
+  }
   if (!failed.empty()) {
     for (const auto& oldChannel : m_channels) {
       if (std::find(failed.begin(), failed.end(), oldChannel.provider) == failed.end()) continue;
@@ -54,6 +67,7 @@ bool ChannelManager::LoadChannels(const std::vector<UltimateProvider>& providers
     }
   }
 
+  m_complete = complete;
   m_channels = std::move(newChannels);
   m_channelLookup = std::move(newLookup);
   m_channelIndex.clear();
@@ -230,7 +244,27 @@ bool ChannelManager::GetChannels(bool radio, kodi::addon::PVRChannelsResultSet& 
       results.Add(kodiChannel);
     }
   }
-  return true;
+  return m_complete;
+}
+
+bool ChannelManager::GetGroupMembers(bool radio, const std::string& groupName,
+                                     kodi::addon::PVRChannelGroupMembersResultSet& results) const {
+  std::shared_lock<std::shared_mutex> lock(m_dataMutex);
+  for (const auto& channel : m_channels) {
+    if (channel.isRadio == radio) {
+      kodi::addon::PVRChannelGroupMember member;
+      member.SetGroupName(groupName);
+      member.SetChannelUniqueId(channel.uid);
+      member.SetChannelNumber(channel.channelNumber);
+      results.Add(member);
+    }
+  }
+  return m_complete;
+}
+
+bool ChannelManager::IsComplete() const {
+  std::shared_lock<std::shared_mutex> lock(m_dataMutex);
+  return m_complete;
 }
 
 bool ChannelManager::GetChannelInfo(int channelUid, std::string& provider, std::string& channelId, int& catchupHours) const {
