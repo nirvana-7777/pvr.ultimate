@@ -70,6 +70,7 @@ bool ChannelManager::LoadChannels(const std::vector<UltimateProvider>& providers
   m_complete = complete;
   m_channels = std::move(newChannels);
   m_channelLookup = std::move(newLookup);
+  HideQualityVariants();
   m_channelIndex.clear();
   for (size_t i = 0; i < m_channels.size(); ++i) {
     m_channelIndex[m_channels[i].uid] = i;
@@ -182,6 +183,8 @@ bool ChannelManager::LoadChannelsForProvider(const std::string& provider, int pr
                        ? channelJson["Language"].get<std::string>() : "en";
     channel.streamingFormat = (channelJson.contains("StreamingFormat") && channelJson["StreamingFormat"].is_string())
                               ? channelJson["StreamingFormat"].get<std::string>() : "";
+    channel.quality = (channelJson.contains("Quality") && channelJson["Quality"].is_string())
+                      ? channelJson["Quality"].get<std::string>() : "";
 
     // "ChannelType" is the field the backend actually sends for this purpose
     // (RecordingManager reads the same field from its own "channels" data).
@@ -225,6 +228,37 @@ bool ChannelManager::LoadChannelsForProvider(const std::string& provider, int pr
   return true;  // CHANGED
 }
 
+void ChannelManager::HideQualityVariants() {
+  auto rank = [](const std::string& quality) {
+    if (quality == "SD") return 1;
+    if (quality == "HD") return 2;
+    if (quality == "UHD" || quality == "4K") return 3;
+    return 0;
+  };
+  const ResolutionFilter filter = m_resolutionFilter.load();
+
+  // (isRadio, channel number) -> rank of the variant that stays visible
+  std::map<std::pair<bool, int>, int> best;
+  if (filter != ResolutionFilter::All) {
+    for (const auto& channel : m_channels) {
+      const int r = rank(channel.quality);
+      if (r == 0) continue;
+      auto [it, inserted] = best.emplace(std::make_pair(channel.isRadio, channel.channelNumber), r);
+      if (!inserted) {
+        it->second = filter == ResolutionFilter::Highest ? std::max(it->second, r)
+                                                         : std::min(it->second, r);
+      }
+    }
+  }
+
+  // Channels of unknown quality are never hidden.
+  for (auto& channel : m_channels) {
+    const int r = rank(channel.quality);
+    channel.isHidden = filter != ResolutionFilter::All && r != 0 &&
+                       r != best.at({channel.isRadio, channel.channelNumber});
+  }
+}
+
 int ChannelManager::GetChannelsAmount() const {
   std::shared_lock<std::shared_mutex> lock(m_dataMutex);
   return static_cast<int>(m_channels.size());
@@ -240,6 +274,7 @@ bool ChannelManager::GetChannels(bool radio, kodi::addon::PVRChannelsResultSet& 
       kodiChannel.SetChannelNumber(channel.channelNumber);
       kodiChannel.SetChannelName(channel.channelName);
       kodiChannel.SetIconPath(channel.iconPath);
+      kodiChannel.SetIsHidden(channel.isHidden);
       kodiChannel.SetClientProviderUid(channel.providerUniqueId);
       results.Add(kodiChannel);
     }

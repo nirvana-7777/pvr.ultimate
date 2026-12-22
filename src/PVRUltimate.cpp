@@ -32,6 +32,8 @@ CPVRUltimate::CPVRUltimate()
     m_providerManager->LoadLocalSelection(kodi::addon::GetUserPath("provider_selection.json"));
   }
   m_channelManager = std::make_unique<ChannelManager>();
+  m_channelManager->SetResolutionFilter(
+      static_cast<ResolutionFilter>(kodi::addon::GetSettingInt("resolution_filter", 0)));
   m_epgManager = std::make_unique<EPGManager>();
   m_recordingManager = std::make_unique<RecordingManager>();
   m_timerManager = std::make_unique<TimerManager>();
@@ -369,6 +371,11 @@ ADDON_STATUS CPVRUltimate::SetSetting(const std::string& settingName,
     std::lock_guard<std::mutex> lock(m_configMutex);
     m_customHeaders = settingValue.GetString();
     kodi::Log(ADDON_LOG_INFO, "Custom headers changed");
+    return ADDON_STATUS_NEED_RESTART;
+  }
+  else if (settingName == "resolution_filter") {
+    m_channelManager->SetResolutionFilter(static_cast<ResolutionFilter>(settingValue.GetInt()));
+    kodi::Log(ADDON_LOG_INFO, "Resolution filter changed to: %d", settingValue.GetInt());
     return ADDON_STATUS_NEED_RESTART;
   }
   else if (settingName == "provider_selection") {

@@ -75,6 +75,20 @@
                     <control type="toggle"/>
                 </setting>
             </group>
+            <group id="5" label="30929">
+                <setting id="resolution_filter" type="integer" label="30930" help="30931">
+                    <level>0</level>
+                    <default>0</default>
+                    <constraints>
+                        <options>
+                            <option label="30932">0</option>
+                            <option label="30933">1</option>
+                            <option label="30934">2</option>
+                        </options>
+                    </constraints>
+                    <control type="spinner" format="string"/>
+                </setting>
+            </group>
         </category>
 
         <!-- Provider selection: acts like a button. Toggle on + confirm with OK opens the dialog. -->

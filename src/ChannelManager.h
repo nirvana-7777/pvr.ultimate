@@ -6,9 +6,13 @@
 #include <map>
 #include <unordered_map>
 #include <shared_mutex>
+#include <atomic>
 #include <functional>
 #include <string>
 #include <nlohmann/json.hpp>
+
+// Which resolution variants of a channel stay visible; values match settings.xml.
+enum class ResolutionFilter { All = 0, Highest = 1, Lowest = 2 };
 
 class ChannelManager {
 public:
@@ -20,6 +24,8 @@ public:
                       const std::function<std::string(const std::string&)>& httpGet,
                       const std::function<bool(const std::string&, nlohmann::json&)>& parseJson,
                       std::vector<std::string>* failedProviders = nullptr);
+
+    void SetResolutionFilter(ResolutionFilter filter) { m_resolutionFilter = filter; }
 
     int GetChannelsAmount() const;
     // Both return IsComplete(), read under the same lock as the data they deliver.
@@ -52,9 +58,12 @@ private:
                                         std::vector<UltimateChannel>& outChannels,
                                         std::map<int, ChannelLookupInfo>& outLookup);
 
+    void HideQualityVariants();
+
     std::vector<UltimateChannel> m_channels;
     std::map<int, ChannelLookupInfo> m_channelLookup;  // keyed by channel uid
     std::unordered_map<int, size_t> m_channelIndex;  // channel uid -> index into m_channels, O(1) GetChannelByUid
     bool m_complete = false;
     mutable std::shared_mutex m_dataMutex;
+    std::atomic<ResolutionFilter> m_resolutionFilter{ResolutionFilter::All};
 };
